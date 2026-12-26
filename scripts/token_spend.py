@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compute lifetime AI token spend from local Claude Code, Codex, Cursor, and Antigravity logs.
+"""Compute lifetime AI token spend from local Claude Code, Codex, Cursor, Antigravity and Grok logs.
 
 Keeps a ledger in ~/Library/Application Support/token-spend/ledger.json that
 only ever grows, and publishes aggregate totals (no log content) to
@@ -31,12 +31,28 @@ ENDPOINT = f"repos/{REPO}/contents/{REMOTE_PATH}"
 LABEL = "com.thesilentprogramer.token-spend"
 GH_FALLBACKS = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
 SYSTEM_PYTHON = "/usr/bin/python3"
-LEDGER_VERSION = 2
+LEDGER_VERSION = 3
 CODEX_FIELDS = ("total_tokens", "cached_input_tokens", "input_tokens", "output_tokens", "reasoning_output_tokens")
+# Grok Build names its counters differently across builds; accept every spelling seen.
+GROK_INPUT_KEYS = ("inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
+GROK_OUTPUT_KEYS = ("outputTokens", "output_tokens", "completionTokens", "completion_tokens")
+GROK_CACHE_READ_KEYS = (
+    "cachedReadTokens", "cached_read_tokens", "cacheReadTokens",
+    "cache_read_tokens", "cachedInputTokens", "cached_input_tokens",
+)
+GROK_CACHE_WRITE_KEYS = (
+    "cacheCreationTokens", "cache_creation_tokens", "cacheWriteTokens", "cache_write_tokens",
+)
+# Tried in order before falling back to copying a locked database.
+CURSOR_RO_URIS = ("mode=ro", "mode=ro&nolock=1", "immutable=1")
+CURSOR_COPY_HEADROOM = 256 << 20
+GROK_SESSION_KEYS = ("session", "sessionUsage", "total", "totals", "usage")
+GROK_MODEL_KEYS = ("models", "perModel", "modelUsage", "byModel")
 CURSOR_USAGE_START_MS = "1761350400000"  # 2025-10-25, matches the first ledger day
 CURSOR_USAGE_PAGE = 200
-# ponytail: dashboard API stops at 50 pages (~10k events). Raise if lifetime history truncates.
-MAX_CURSOR_USAGE_PAGES = 50
+# The page loop stops early on a short or all-duplicate page, so this is only a
+# runaway guard: 500 pages x 200 = 100k events of lifetime history.
+MAX_CURSOR_USAGE_PAGES = 500
 
 
 def support_dir(home):
@@ -188,11 +204,56 @@ def _ms_day(ts):
         return None
 
 
+CURSOR_SAFE_STORAGE_PREFIX = "cursor-safe-"
+
+
+def _is_cursor_safe_storage(token):
+    """Cursor may store its session as an encrypted blob rather than a usable token.
+
+    Unwrapping needs the OS keyring key, which this script does not touch, so the
+    blob is treated as absent instead of being sent to the API as a bearer token.
+    """
+    return bool(token) and token.startswith(CURSOR_SAFE_STORAGE_PREFIX)
+
+
+class CursorAuthError(Exception):
+    """The dashboard rejected our credentials, as opposed to failing transiently."""
+
+
+def _looks_like_sign_in(raw, ctype):
+    """True when a 200 body is Cursor's HTML sign-in page rather than JSON."""
+    head = raw[:256].lstrip().lower()
+    return "html" in ctype or head.startswith(b"<!doctype") or head.startswith(b"<html")
+
+
+def _warn_cursor_auth(detail, token=None):
+    """Loud, distinct notice: on auth failure no dashboard tokens are counted at all."""
+    lines = [
+        "cursor dashboard AUTH FAILED: %s" % detail,
+        "  No dashboard usage was counted. Local bubbles alone undercount badly,",
+        "  because current Cursor builds leave bubble tokenCount at 0.",
+    ]
+    if token and "::" not in urllib.parse.unquote(token) and not _cursor_user_id(token):
+        lines.append("  The stored token carries no user-id prefix, so this Cursor build")
+        lines.append("  likely no longer keeps a usable session token in state.vscdb.")
+    lines.append("  Set CURSOR_TOKEN to a fresh dashboard session token to restore counting.")
+    print("\n".join(lines))
+
+
 def _http_json_post(url, headers, payload):
     body = json.dumps(payload).encode()
     req = urllib.request.Request(url, data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode())
+        raw = resp.read()
+        ctype = (resp.headers.get("content-type") or "").lower()
+    try:
+        return json.loads(raw.decode())
+    except (ValueError, UnicodeDecodeError):
+        # Cursor answers an expired cookie with 200 and a sign-in page, not 401, so a
+        # non-JSON body here means stale auth rather than a transient server blip.
+        if _looks_like_sign_in(raw, ctype):
+            raise CursorAuthError("server returned the sign-in page")
+        raise
 
 
 def _cursor_env_token():
@@ -232,7 +293,18 @@ def _scan_cursor_dashboard(token, start_ms=None):
     """
     if not token:
         return {}
-    token = _resolve_cursor_token(token)
+    original_token = token
+    try:
+        token = _resolve_cursor_token(token)
+    except CursorAuthError as exc:
+        _warn_cursor_auth(str(exc), original_token)
+        return {}
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403):
+            _warn_cursor_auth("HTTP %s exchanging the API key" % exc.code, original_token)
+        else:
+            print("cursor dashboard skipped: %s" % exc)
+        return {}
     user_id = _cursor_user_id(token)
     cookie = token
     if "::" in cookie and "%3A%3A" not in cookie:
@@ -245,9 +317,10 @@ def _scan_cursor_dashboard(token, start_ms=None):
         "endDate": end_ms,
         "pageSize": CURSOR_USAGE_PAGE,
     }
+    # api2 wants a numeric account id, so the "user_..." string from the token is
+    # rejected with HTTP 400. The Bearer token already scopes the query to one
+    # account, so send no userId at all rather than the wrong kind of id.
     api2_payload = dict(dashboard_payload)
-    if user_id:
-        api2_payload["userId"] = user_id
     attempts = (
         (
             "https://cursor.com/api/dashboard/get-filtered-usage-events",
@@ -271,6 +344,7 @@ def _scan_cursor_dashboard(token, start_ms=None):
         ),
     )
     last_error = None
+    auth_error = None
     for url, headers, payload in attempts:
         sessions = {}
         seen = set()
@@ -292,8 +366,9 @@ def _scan_cursor_dashboard(token, start_ms=None):
                     out = int(usage.get("outputTokens") or usage.get("output_tokens") or 0)
                     cache_read = int(usage.get("cacheReadTokens") or usage.get("cache_read_tokens") or 0)
                     cache_write = int(usage.get("cacheWriteTokens") or usage.get("cache_write_tokens") or 0)
-                    # Card total historically ignored cache reads (old bubbles had none).
-                    total, fresh = _token_pair(inp, out, 0, cache_write)
+                    # Cache reads are real tokens and dominate agent traffic, so they
+                    # belong in `all` exactly as they do for Claude, Codex and bubbles.
+                    total, fresh = _token_pair(inp, out, cache_read, cache_write)
                     if total <= 0:
                         continue
                     stamp = event.get("timestamp")
@@ -316,27 +391,48 @@ def _scan_cursor_dashboard(token, start_ms=None):
             if sessions:
                 return sessions
             last_error = "empty"
+        except CursorAuthError as exc:
+            auth_error = last_error = str(exc)
         except urllib.error.HTTPError as exc:
             last_error = "HTTP %s" % exc.code
+            if exc.code in (401, 403):
+                auth_error = last_error
         except (urllib.error.URLError, TimeoutError, ValueError, OSError, json.JSONDecodeError) as exc:
             last_error = str(exc.reason) if isinstance(exc, urllib.error.URLError) else str(exc)
-    if last_error:
+    # Auth is terminal and silently zeroes the richest source, so it gets its own notice.
+    if auth_error:
+        _warn_cursor_auth(auth_error, original_token)
+    elif last_error:
         print("cursor dashboard skipped: %s" % last_error)
     return {}
 
 
 def _open_sqlite_ro(path):
-    """Read-only connection. Copies path to a temp file only if the direct open fails."""
-    try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        con.execute("SELECT 1")
-        return con, None
-    except sqlite3.Error:
-        fd, tmp = tempfile.mkstemp(suffix=".db")
-        os.close(fd)
-        shutil.copyfile(path, tmp)
-        con = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
-        return con, tmp
+    """Read-only connection, preferring an in-place open over copying the database.
+
+    A live Cursor DB is WAL-mode and multi-gigabyte, so a plain mode=ro open fails
+    (it cannot create the -shm file) and the copy is a last resort. nolock and
+    immutable read it where it lies; immutable may see a slightly stale snapshot,
+    which is safe here because the ledger only ever keeps the larger count.
+    """
+    for flags in CURSOR_RO_URIS:
+        try:
+            con = sqlite3.connect(f"file:{path}?{flags}", uri=True)
+            con.execute("SELECT count(*) FROM sqlite_master")
+            return con, None
+        except sqlite3.Error:
+            continue
+    need = os.path.getsize(path)
+    free = shutil.disk_usage(tempfile.gettempdir()).free
+    if free < need + CURSOR_COPY_HEADROOM:
+        raise OSError(
+            "cannot copy %d MiB database; %d MiB free" % (need >> 20, free >> 20)
+        )
+    fd, tmp = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    shutil.copyfile(path, tmp)
+    con = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+    return con, tmp
 
 
 def _merge_session(sessions, cid, total, fresh, day):
@@ -367,7 +463,10 @@ def scan_cursor(home):
         tmp = None
         try:
             con, tmp = _open_sqlite_ro(path)
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error) as exc:
+            # No DB means no bubbles, and no auth token unless CURSOR_TOKEN is set,
+            # so Cursor can contribute nothing at all. Say so rather than scan silently.
+            print("cursor database unreadable: %s" % exc)
             con = None
             tmp = None
         if con is not None:
@@ -376,8 +475,18 @@ def scan_cursor(home):
                     row = con.execute(
                         "SELECT value FROM ItemTable WHERE key = ?", ("cursorAuth/accessToken",)
                     ).fetchone()
-                    if row and row[0]:
-                        token = row[0].decode("utf-8", "replace") if isinstance(row[0], bytes) else row[0]
+                    if row and row[0] and not token:
+                        # An explicit CURSOR_TOKEN always wins: the stored value is
+                        # often a Safe Storage blob that no endpoint accepts, and
+                        # letting it overwrite a good env token kills the scan.
+                        stored = row[0].decode("utf-8", "replace") if isinstance(row[0], bytes) else row[0]
+                        if _is_cursor_safe_storage(stored):
+                            print(
+                                "cursor: stored session is Safe Storage encrypted; "
+                                "set CURSOR_TOKEN to read the dashboard"
+                            )
+                        else:
+                            token = stored
                 except sqlite3.Error:
                     pass
                 try:
@@ -555,6 +664,131 @@ def scan_antigravity(home):
     return sessions
 
 
+def _grok_num(block, keys):
+    for key in keys:
+        value = block.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+    return 0
+
+
+def _grok_counts(block):
+    """(all, fresh) from one Grok usage block, or None when it holds no token fields.
+
+    Builds disagree on whether inputTokens already covers cached reads. When input is
+    large enough to contain them, treat it as inclusive so they are not counted twice;
+    reasoning tokens are left alone because output is documented to already include them.
+    """
+    if not isinstance(block, dict):
+        return None
+    inp = _grok_num(block, GROK_INPUT_KEYS)
+    out = _grok_num(block, GROK_OUTPUT_KEYS)
+    cache_read = _grok_num(block, GROK_CACHE_READ_KEYS)
+    cache_write = _grok_num(block, GROK_CACHE_WRITE_KEYS)
+    if not (inp or out or cache_read or cache_write):
+        return None
+    if cache_read and inp >= cache_read:
+        fresh = inp + out + cache_write - cache_read
+        total = inp + out + cache_write
+    else:
+        total, fresh = _token_pair(inp, out, cache_read, cache_write)
+    return (total, fresh) if total > 0 else None
+
+
+def _grok_session_usage(obj):
+    """(all, fresh) for a session: a session-level block wins over summed per-model blocks."""
+    if not isinstance(obj, dict):
+        return None
+    for key in GROK_SESSION_KEYS:
+        counts = _grok_counts(obj.get(key))
+        if counts:
+            return counts
+    counts = _grok_counts(obj)
+    if counts:
+        return counts
+    for key in GROK_MODEL_KEYS:
+        block = obj.get(key)
+        if not isinstance(block, dict):
+            continue
+        all_sum = fresh_sum = 0
+        for value in block.values():
+            part = _grok_counts(value)
+            if part:
+                all_sum += part[0]
+                fresh_sum += part[1]
+        if all_sum > 0:
+            return all_sum, fresh_sum
+    return None
+
+
+def _grok_legacy_usage(path):
+    """High-water mark from a legacy updates.jsonl, whose usage rows are cumulative."""
+    best = None
+    for o in read_json_lines(path, "usage"):
+        block = ((o.get("params") or {}).get("update") or {}).get("usage")
+        counts = _grok_session_usage(block) or _grok_session_usage(o.get("usage"))
+        if counts and (best is None or counts[0] > best[0]):
+            best = counts
+    return best
+
+
+def _grok_day(path):
+    """UTC day for a session, from its meta.json when present, else the file itself."""
+    meta = os.path.join(os.path.dirname(path), "meta.json")
+    if os.path.isfile(meta):
+        try:
+            with open(meta, encoding="utf-8") as fh:
+                data = json.load(fh)
+            for key in ("createdAt", "created_at", "startedAt", "started_at", "timestamp"):
+                value = data.get(key)
+                if isinstance(value, str) and len(value) >= 10:
+                    return value[:10]
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    return _ms_day(value if value > 1e11 else value * 1000)
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        return _file_day(path)
+    except OSError:
+        return None
+
+
+def scan_grok(home):
+    """Per session {all, fresh, day} from Grok Build logs.
+
+    Current builds keep a snapshot at agent-host/sessions/<id>/usage.json; older ones
+    keep a cumulative transcript at sessions/<workspace>/<id>/updates.jsonl. GROK_HOME
+    moves the whole tree. Unreadable sessions are skipped, so a bad file costs one
+    session rather than the run.
+    """
+    root = os.environ.get("GROK_HOME") or os.path.join(home, ".grok")
+    if not os.path.isdir(root):
+        return {}
+    sessions = {}
+    for path in sorted(glob.glob(os.path.join(root, "agent-host", "sessions", "*", "usage.json"))):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                counts = _grok_session_usage(json.load(fh))
+        except (OSError, ValueError):
+            continue
+        if counts:
+            sessions[os.path.basename(os.path.dirname(path))] = {
+                "all": counts[0], "fresh": counts[1], "day": _grok_day(path),
+            }
+    for name in ("updates.jsonl", "chat_history.jsonl"):
+        for path in sorted(glob.glob(os.path.join(root, "sessions", "*", "*", name))):
+            sid = os.path.basename(os.path.dirname(path))
+            if sid in sessions:
+                continue
+            try:
+                counts = _grok_legacy_usage(path)
+            except OSError:
+                continue
+            if counts:
+                sessions[sid] = {"all": counts[0], "fresh": counts[1], "day": _grok_day(path)}
+    return sessions
+
+
 def scan_stats_cache(home):
     """Lump totals from ~/.claude/stats-cache.json, or None if it is missing."""
     path = os.path.join(home, ".claude", "stats-cache.json")
@@ -582,7 +816,10 @@ def load_ledger(path):
     if os.path.exists(path):
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
-    return {"version": LEDGER_VERSION, "stats_cache": None, "codex": {}, "claude": {}, "cursor": {}, "antigravity": {}}
+    return {
+        "version": LEDGER_VERSION, "stats_cache": None, "codex": {},
+        "claude": {}, "cursor": {}, "antigravity": {}, "grok": {},
+    }
 
 
 def merge_counts(stored, fresh):
@@ -596,7 +833,7 @@ def merge_counts(stored, fresh):
                 current[field] = value
 
 
-def update_ledger(ledger, claude, codex, stats_cache, cursor=None, antigravity=None):
+def update_ledger(ledger, claude, codex, stats_cache, cursor=None, antigravity=None, grok=None):
     # The stats cache is a frozen baseline: record it once and never touch it again.
     if ledger.get("stats_cache") is None and stats_cache is not None:
         ledger["stats_cache"] = stats_cache
@@ -604,6 +841,7 @@ def update_ledger(ledger, claude, codex, stats_cache, cursor=None, antigravity=N
     merge_counts(ledger.setdefault("codex", {}), codex)
     merge_counts(ledger.setdefault("cursor", {}), cursor or {})
     merge_counts(ledger.setdefault("antigravity", {}), antigravity or {})
+    merge_counts(ledger.setdefault("grok", {}), grok or {})
     return ledger
 
 
@@ -637,6 +875,7 @@ def summarize(ledger):
         "codex": {"all": 0, "fresh": 0},
         "cursor": {"all": 0, "fresh": 0},
         "antigravity": {"all": 0, "fresh": 0},
+        "grok": {"all": 0, "fresh": 0},
     }
     days = [base["since"]] if base.get("since") else []
     for day, counts in ledger.get("claude", {}).items():
@@ -652,7 +891,7 @@ def summarize(ledger):
             continue
         sources["codex"]["all"] += counts["all"]
         sources["codex"]["fresh"] += counts["fresh"]
-    for name in ("cursor", "antigravity"):
+    for name in ("cursor", "antigravity", "grok"):
         for counts in ledger.get(name, {}).values():
             if counts.get("day"):
                 days.append(counts["day"])
@@ -681,6 +920,7 @@ def compute(home, ledger_path, published=None):
         scan_stats_cache(home),
         scan_cursor(home),
         scan_antigravity(home),
+        scan_grok(home),
     )
     result = summarize(ledger)
     # Counting less than what is published means the ledger was lost and rebuilt from

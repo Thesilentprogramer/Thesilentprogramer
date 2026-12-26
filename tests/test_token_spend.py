@@ -446,7 +446,8 @@ class ExtraSourceTests(unittest.TestCase):
         with mock.patch.object(MODULE, "_http_json_post", return_value=events):
             got = MODULE.scan_cursor(str(self.home))
 
-        self.assertEqual(got["new-chat"]["all"], 32)
+        # all counts the 100 cache reads, fresh does not: 20 + 8 + 4 (+ 100).
+        self.assertEqual(got["new-chat"]["all"], 132)
         self.assertEqual(got["new-chat"]["fresh"], 32)
         self.assertEqual(got["legacy"], {"all": 150, "fresh": 150, "day": "2026-01-02"})
 
@@ -599,6 +600,108 @@ class ExtraSourceTests(unittest.TestCase):
         self.assertEqual(ledger["antigravity"]["sess"]["fresh"], 150)
 
 
+class GrokTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_usage(self, sid, usage, meta=None):
+        d = self.home / ".grok" / "agent-host" / "sessions" / sid
+        d.mkdir(parents=True)
+        (d / "usage.json").write_text(json.dumps(usage))
+        if meta is not None:
+            (d / "meta.json").write_text(json.dumps(meta))
+        return d
+
+    def test_missing_tree_is_empty(self):
+        self.assertEqual(MODULE.scan_grok(str(self.home)), {})
+
+    def test_cache_inclusive_input_is_not_double_counted(self):
+        # inputTokens (500) already covers cachedReadTokens (400).
+        self.write_usage("s1", {
+            "inputTokens": 500, "outputTokens": 60,
+            "cachedReadTokens": 400, "cacheCreationTokens": 10,
+        }, meta={"createdAt": "2026-03-04T05:06:07Z"})
+        got = MODULE.scan_grok(str(self.home))
+        self.assertEqual(got["s1"], {"all": 570, "fresh": 170, "day": "2026-03-04"})
+
+    def test_cache_exclusive_input_is_added(self):
+        # inputTokens (20) is smaller than the cache reads, so it excludes them.
+        self.write_usage("s2", {
+            "inputTokens": 20, "outputTokens": 5, "cachedReadTokens": 300,
+        }, meta={"createdAt": "2026-03-05T00:00:00Z"})
+        got = MODULE.scan_grok(str(self.home))
+        self.assertEqual(got["s2"], {"all": 325, "fresh": 25, "day": "2026-03-05"})
+
+    def test_session_block_wins_over_per_model_blocks(self):
+        self.write_usage("s3", {
+            "session": {"inputTokens": 100, "outputTokens": 10},
+            "models": {"grok-4": {"inputTokens": 90, "outputTokens": 9}},
+        }, meta={"createdAt": "2026-03-06T00:00:00Z"})
+        got = MODULE.scan_grok(str(self.home))
+        self.assertEqual(got["s3"]["all"], 110)
+
+    def test_per_model_blocks_are_summed_when_no_session_block(self):
+        self.write_usage("s4", {
+            "models": {
+                "grok-4": {"inputTokens": 10, "outputTokens": 1},
+                "grok-4-fast": {"inputTokens": 20, "outputTokens": 2},
+            },
+        }, meta={"createdAt": "2026-03-07T00:00:00Z"})
+        got = MODULE.scan_grok(str(self.home))
+        self.assertEqual(got["s4"]["all"], 33)
+
+    def test_zero_and_broken_sessions_are_skipped(self):
+        self.write_usage("zero", {"inputTokens": 0, "outputTokens": 0})
+        bad = self.home / ".grok" / "agent-host" / "sessions" / "bad"
+        bad.mkdir(parents=True)
+        (bad / "usage.json").write_text("{not json")
+        self.assertEqual(MODULE.scan_grok(str(self.home)), {})
+
+    def test_legacy_updates_jsonl_uses_high_water_mark(self):
+        d = self.home / ".grok" / "sessions" / "wsA" / "old1"
+        d.mkdir(parents=True)
+        write_jsonl(d / "updates.jsonl", [
+            {"params": {"update": {"usage": {"inputTokens": 5, "outputTokens": 1}}}},
+            {"params": {"update": {"usage": {"inputTokens": 40, "outputTokens": 9}}}},
+            {"params": {"update": {"usage": {"inputTokens": 30, "outputTokens": 4}}}},
+        ])
+        got = MODULE.scan_grok(str(self.home))
+        self.assertEqual(got["old1"]["all"], 49)
+
+    def test_agent_host_session_wins_over_legacy_duplicate(self):
+        self.write_usage("dup", {"inputTokens": 100, "outputTokens": 0})
+        d = self.home / ".grok" / "sessions" / "wsA" / "dup"
+        d.mkdir(parents=True)
+        write_jsonl(d / "updates.jsonl", [
+            {"params": {"update": {"usage": {"inputTokens": 7, "outputTokens": 0}}}},
+        ])
+        got = MODULE.scan_grok(str(self.home))
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got["dup"]["all"], 100)
+
+    def test_grok_home_env_overrides_tree(self):
+        other = Path(self.tmp.name) / "elsewhere"
+        d = other / "agent-host" / "sessions" / "env1"
+        d.mkdir(parents=True)
+        (d / "usage.json").write_text(json.dumps({"inputTokens": 11, "outputTokens": 1}))
+        with mock.patch.dict(os.environ, {"GROK_HOME": str(other)}):
+            got = MODULE.scan_grok(str(self.home))
+        self.assertEqual(got["env1"]["all"], 12)
+
+    def test_grok_totals_reach_the_summary(self):
+        self.write_usage("s1", {"inputTokens": 1000, "outputTokens": 200},
+                         meta={"createdAt": "2026-03-04T00:00:00Z"})
+        ledger = Path(self.tmp.name) / "ledger.json"
+        sources, totals, _ = MODULE.compute(str(self.home), str(ledger))
+        self.assertEqual(sources["grok"], {"all": 1200, "fresh": 1200})
+        self.assertEqual(totals["all"], 1200)
+
+
 class UploadTests(unittest.TestCase):
     def run_upload(self, remote_total, local_total):
         remote = {"total": remote_total, "fresh": 1, "since": "2025-12-26", "updated": "x"}
@@ -635,6 +738,129 @@ class UploadTests(unittest.TestCase):
             MODULE.upload("gh", MODULE.fetch_published("gh"), {"total": 1})
         self.assertEqual(gh_api.call_count, 1)
         self.assertIn("is not on main yet", out.getvalue())
+
+
+class CursorAuthTests(unittest.TestCase):
+    SIGN_IN = b"<!doctype html>\n<html><head><title>Signing in to Cursor</title></head></html>"
+
+    def fake_resp(self, raw, ctype):
+        class R:
+            headers = {"content-type": ctype}
+            def read(self_inner): return raw
+            def __enter__(self_inner): return self_inner
+            def __exit__(self_inner, *a): return False
+        return R()
+
+    def test_sign_in_page_on_200_raises_auth_error(self):
+        with mock.patch.object(MODULE.urllib.request, "urlopen",
+                               return_value=self.fake_resp(self.SIGN_IN, "text/html; charset=utf-8")):
+            with self.assertRaises(MODULE.CursorAuthError):
+                MODULE._http_json_post("https://x", {}, {})
+
+    def test_non_json_non_html_still_raises_value_error(self):
+        # Garbage that is not a sign-in page is a server blip, not an auth failure.
+        with mock.patch.object(MODULE.urllib.request, "urlopen",
+                               return_value=self.fake_resp(b"\x00\x01garbage", "application/json")):
+            with self.assertRaises(ValueError):
+                MODULE._http_json_post("https://x", {}, {})
+        self.assertFalse(issubclass(MODULE.CursorAuthError, ValueError))
+
+    def test_valid_json_is_returned(self):
+        with mock.patch.object(MODULE.urllib.request, "urlopen",
+                               return_value=self.fake_resp(b'{"a": 1}', "application/json")):
+            self.assertEqual(MODULE._http_json_post("https://x", {}, {}), {"a": 1})
+
+    def test_auth_failure_prints_loud_distinct_warning(self):
+        out = io.StringIO()
+        with mock.patch.object(MODULE, "_http_json_post",
+                               side_effect=MODULE.CursorAuthError("server returned the sign-in page")), \
+             redirect_stdout(out):
+            got = MODULE._scan_cursor_dashboard("cursor-safe-abc123")
+        text = out.getvalue()
+        self.assertEqual(got, {})
+        self.assertIn("AUTH FAILED", text)
+        self.assertIn("CURSOR_TOKEN", text)
+        # The shape hint fires for a token with no user-id prefix.
+        self.assertIn("no user-id prefix", text)
+        self.assertNotIn("dashboard skipped", text)
+
+    def make_db(self, home, stored_token):
+        d = home / "Library" / "Application Support" / "Cursor" / "User" / "globalStorage"
+        d.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(d / "state.vscdb")
+        con.execute("CREATE TABLE ItemTable (key TEXT UNIQUE, value BLOB)")
+        con.execute("INSERT INTO ItemTable VALUES (?, ?)", ("cursorAuth/accessToken", stored_token))
+        con.execute("CREATE TABLE cursorDiskKV (key TEXT UNIQUE, value BLOB)")
+        con.commit()
+        con.close()
+
+    def test_env_token_is_not_clobbered_by_stored_blob(self):
+        # The regression: a Safe Storage blob in the DB overwrote a good CURSOR_TOKEN,
+        # so every dashboard request went out with a credential no endpoint accepts.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "home"
+        home.mkdir()
+        self.make_db(home, "cursor-safe-v1:AAAA")
+        seen = []
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"CURSOR_TOKEN": "env-token"}), \
+             mock.patch.object(MODULE, "_scan_cursor_dashboard",
+                               side_effect=lambda t, *a, **k: seen.append(t) or {}), \
+             redirect_stdout(out):
+            MODULE.scan_cursor(str(home))
+        self.assertEqual(seen, ["env-token"])
+        # With a usable env token the stored blob is irrelevant, so no notice is due.
+        self.assertNotIn("Safe Storage", out.getvalue())
+
+    def test_usable_stored_token_is_still_used_without_env(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "home"
+        home.mkdir()
+        self.make_db(home, "user_1::real-token")
+        seen = []
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(MODULE, "_scan_cursor_dashboard",
+                               side_effect=lambda t, *a, **k: seen.append(t) or {}):
+            os.environ.pop("CURSOR_TOKEN", None)
+            os.environ.pop("CURSOR_SESSION_TOKEN", None)
+            MODULE.scan_cursor(str(home))
+        self.assertEqual(seen, ["user_1::real-token"])
+
+    def test_safe_storage_blob_is_never_sent_as_a_token(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "home"
+        home.mkdir()
+        self.make_db(home, "cursor-safe-v1:AAAA")
+        seen = []
+        out = io.StringIO()
+        with mock.patch.object(MODULE, "_scan_cursor_dashboard",
+                               side_effect=lambda t, *a, **k: seen.append(t) or {}), \
+             redirect_stdout(out):
+            os.environ.pop("CURSOR_TOKEN", None)
+            os.environ.pop("CURSOR_SESSION_TOKEN", None)
+            MODULE.scan_cursor(str(home))
+        # Empty token short-circuits the dashboard rather than sending the blob.
+        self.assertTrue(all(not t for t in seen))
+        self.assertFalse(any(str(t).startswith("cursor-safe-") for t in seen))
+
+    def test_http_401_is_treated_as_auth(self):
+        err = MODULE.urllib.error.HTTPError("https://x", 401, "no", {}, None)
+        out = io.StringIO()
+        with mock.patch.object(MODULE, "_http_json_post", side_effect=err), redirect_stdout(out):
+            MODULE._scan_cursor_dashboard("user_1::tok")
+        self.assertIn("AUTH FAILED", out.getvalue())
+
+    def test_transient_failure_keeps_the_quiet_notice(self):
+        err = MODULE.urllib.error.HTTPError("https://x", 503, "busy", {}, None)
+        out = io.StringIO()
+        with mock.patch.object(MODULE, "_http_json_post", side_effect=err), redirect_stdout(out):
+            MODULE._scan_cursor_dashboard("user_1::tok")
+        text = out.getvalue()
+        self.assertIn("dashboard skipped: HTTP 503", text)
+        self.assertNotIn("AUTH FAILED", text)
 
 
 if __name__ == "__main__":
